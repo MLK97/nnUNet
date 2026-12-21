@@ -1,16 +1,19 @@
 import argparse
 import multiprocessing
+import os
 import shutil
 from copy import deepcopy
 from typing import List, Union, Tuple
 
 import numpy as np
 from batchgenerators.utilities.file_and_folder_operations import load_json, join, subfiles, \
-    maybe_mkdir_p, isdir, save_pickle, load_pickle, isfile
+    maybe_mkdir_p, isdir, isfile, save_json
+
 from nnunetv2.configuration import default_num_processes
 from nnunetv2.imageio.base_reader_writer import BaseReaderWriter
 from nnunetv2.utilities.label_handling.label_handling import LabelManager
 from nnunetv2.utilities.plans_handling.plans_handler import PlansManager
+from nnunetv2.utilities.serialization import load_properties, save_properties
 
 
 def average_probabilities(list_of_files: List[str]) -> np.ndarray:
@@ -34,15 +37,29 @@ def merge_files(list_of_files,
                 image_reader_writer: BaseReaderWriter,
                 label_manager: LabelManager,
                 save_probabilities: bool = False):
-    # load the pkl file associated with the first file in list_of_files
-    properties = load_pickle(list_of_files[0][:-4] + '.pkl')
+    # the properties of the first file in list_of_files
+    properties = load_properties(list_of_files[0][:-4])
     # load and average predictions
     probabilities = average_probabilities(list_of_files)
-    segmentation = label_manager.convert_logits_to_segmentation(probabilities)
+    segmentation = label_manager.convert_probabilities_to_segmentation(probabilities)
     image_reader_writer.write_seg(segmentation, output_filename_truncated + output_file_ending, properties)
     if save_probabilities:
         np.savez_compressed(output_filename_truncated + '.npz', probabilities=probabilities)
-        save_pickle(probabilities, output_filename_truncated + '.pkl')
+        save_properties(properties, output_filename_truncated)
+
+
+def _check_same_image_reader_writer(plans_files: List[str]) -> None:
+    """
+    Predictions are averaged voxel by voxel in the array orientation of the reader each model was planned with. Two
+    readers can orient the same image differently (SimpleITKIO keeps the stored array order, SimpleITKIOWithReorient,
+    the default since nnU-Net 2.9.0, reorients to RAS), and averaging across them would mix voxels from different
+    places. plans.json files that do not exist are skipped.
+    """
+    readers = {f: load_json(f)['image_reader_writer'] for f in plans_files if isfile(f)}
+    if len(set(readers.values())) > 1:
+        raise RuntimeError('Cannot ensemble predictions of models that use different image readers, because the '
+                           'readers may orient the images differently: ' +
+                           ', '.join(f'{r} ({f})' for f, r in readers.items()))
 
 
 def ensemble_folders(list_of_input_folders: List[str],
@@ -76,6 +93,7 @@ def ensemble_folders(list_of_input_folders: List[str],
         plans = load_json(join(list_of_input_folders[0], 'plans.json'))
 
     plans_manager = PlansManager(plans)
+    _check_same_image_reader_writer([join(i, 'plans.json') for i in list_of_input_folders])
 
     # now collect the files in each of the folders and enforce that all files are present in all folders
     files_per_folder = [set(subfiles(i, suffix='.npz', join=False)) for i in list_of_input_folders]
@@ -93,7 +111,7 @@ def ensemble_folders(list_of_input_folders: List[str],
     label_manager = plans_manager.get_label_manager(dataset_json)
 
     maybe_mkdir_p(output_folder)
-    shutil.copy(join(list_of_input_folders[0], 'dataset.json'), output_folder)
+    save_json(dataset_json, os.path.join(output_folder, 'dataset.json'), sort_keys=False)
 
     with multiprocessing.get_context("spawn").Pool(num_processes) as pool:
         num_preds = len(s)
@@ -134,6 +152,7 @@ def ensemble_crossvalidations(list_of_trained_model_folders: List[str],
     """
     dataset_json = load_json(join(list_of_trained_model_folders[0], 'dataset.json'))
     plans_manager = PlansManager(join(list_of_trained_model_folders[0], 'plans.json'))
+    _check_same_image_reader_writer([join(i, 'plans.json') for i in list_of_trained_model_folders])
 
     # first collect all unique filenames
     files_per_folder = {}

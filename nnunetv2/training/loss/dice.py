@@ -1,8 +1,16 @@
 from typing import Callable
 
 import torch
-from nnunetv2.utilities.ddp_allgather import AllGatherGrad
 from torch import nn
+from torch._dynamo import disable
+
+from nnunetv2.utilities.ddp import AllReduceGrad
+
+
+@disable  # collectives do not belong in a compiled graph
+def global_sum(x: torch.Tensor) -> torch.Tensor:
+    """Sum x across all DDP ranks, differentiably. Every rank gets the same result."""
+    return AllReduceGrad.apply(x)
 
 
 class SoftDiceLoss(nn.Module):
@@ -33,9 +41,9 @@ class SoftDiceLoss(nn.Module):
         tp, fp, fn, _ = get_tp_fp_fn_tn(x, y, axes, loss_mask, False)
 
         if self.ddp and self.batch_dice:
-            tp = AllGatherGrad.apply(tp).sum(0)
-            fp = AllGatherGrad.apply(fp).sum(0)
-            fn = AllGatherGrad.apply(fn).sum(0)
+            tp = global_sum(tp)
+            fp = global_sum(fp)
+            fn = global_sum(fn)
 
         if self.clip_tp is not None:
             tp = torch.clip(tp, min=self.clip_tp , max=None)
@@ -82,41 +90,91 @@ class MemoryEfficientSoftDiceLoss(nn.Module):
 
             if x.shape == y.shape:
                 # if this is the case then gt is probably already a one hot encoding
-                y_onehot = y
+                y_onehot = y.to(torch.float32)
             else:
-                y_onehot = torch.zeros(x.shape, device=x.device, dtype=torch.bool)
+                y_onehot = torch.zeros(x.shape, device=x.device, dtype=torch.float32)
                 y_onehot.scatter_(1, y.long(), 1)
 
             if not self.do_bg:
                 y_onehot = y_onehot[:, 1:]
 
-            sum_gt = y_onehot.sum(axes) if loss_mask is None else (y_onehot * loss_mask).sum(axes)
+            sum_gt = y_onehot.sum(axes, dtype=torch.float32) if loss_mask is None else (y_onehot * loss_mask).sum(axes, dtype=torch.float32)
 
         # this one MUST be outside the with torch.no_grad(): context. Otherwise no gradients for you
         if not self.do_bg:
             x = x[:, 1:]
 
         if loss_mask is None:
-            intersect = (x * y_onehot).sum(axes)
-            sum_pred = x.sum(axes)
+            intersect = (x * y_onehot).sum(axes, dtype=torch.float32)
+            sum_pred = x.sum(axes, dtype=torch.float32)
         else:
-            intersect = (x * y_onehot * loss_mask).sum(axes)
-            sum_pred = (x * loss_mask).sum(axes)
+            intersect = (x * y_onehot * loss_mask).sum(axes, dtype=torch.float32)
+            sum_pred = (x * loss_mask).sum(axes, dtype=torch.float32)
 
         if self.batch_dice:
+            # sum over this rank's samples first: ranks can hold different numbers of samples (a global batch that
+            # does not divide by the number of GPUs), and an all-reduce of (b, c) tensors whose b differs across
+            # ranks does not complete
+            intersect = intersect.sum(0, dtype=torch.float32)
+            sum_pred = sum_pred.sum(0, dtype=torch.float32)
+            sum_gt = sum_gt.sum(0, dtype=torch.float32)
+
             if self.ddp:
-                intersect = AllGatherGrad.apply(intersect).sum(0)
-                sum_pred = AllGatherGrad.apply(sum_pred).sum(0)
-                sum_gt = AllGatherGrad.apply(sum_gt).sum(0)
+                intersect = global_sum(intersect)
+                sum_pred = global_sum(sum_pred)
+                sum_gt = global_sum(sum_gt)
 
-            intersect = intersect.sum(0)
-            sum_pred = sum_pred.sum(0)
-            sum_gt = sum_gt.sum(0)
-
-        dc = (2 * intersect + self.smooth) / (torch.clip(sum_gt + sum_pred + self.smooth, 1e-8))
+        dc = (2 * intersect + self.smooth) / (sum_gt + sum_pred + float(self.smooth)).clamp_min(1e-8)
 
         dc = dc.mean()
         return -dc
+
+
+def get_tp_fp_fn_from_argmax(pred_seg: torch.Tensor, gt: torch.Tensor, num_classes: int,
+                             mask: torch.Tensor = None):
+    """
+    tp, fp and fn per class from an argmax'ed prediction, summed over the batch and all spatial axes.
+
+    Equivalent to get_tp_fp_fn_tn(one_hot(pred_seg), gt, axes=[0] + spatial, mask=mask), but without ever
+    building the (b, num_classes, *spatial) one hot - it accumulates the (num_classes, num_classes)
+    confusion matrix over (prediction, target) instead, in a single pass. That matters for the online
+    evaluation on datasets with many classes: at 118 classes / 192^3 / bs2 the one hot alone is ~3.3 GB,
+    while the confusion matrix is 133 KB at 129 classes.
+
+    Only for softmax training (a single label map). Region based training predicts overlapping foreground
+    per head and has no confusion matrix; use get_tp_fp_fn_tn there.
+
+    :param pred_seg: (b, 1, x, y(, z)) integer label map, values in [0, num_classes)
+    :param gt: (b, 1, x, y(, z)) integer label map, values in [0, num_classes)
+    :param num_classes: number of segmentation heads, i.e. len(label_manager.all_labels)
+    :param mask: (b, 1, x, y(, z)), 1 for valid voxels and 0 for invalid (ignore label) ones
+    :return: tp, fp, fn - each an int64 tensor of shape (num_classes, )
+
+    On a CUDA device the confusion matrix is a float32 histogram (torch.histc over a fixed range) instead of
+    torch.bincount. bincount reads the largest index back to the host to size its output, so every validation step
+    waited for the GPU to finish the step's forward pass (twice), which serializes the host's work (loading the
+    next batch, launching kernels) with the GPU's. The histogram needs no host round trip, gives exactly the same
+    counts, and is faster and needs less memory than bincount for 2 to 129 classes. Exactness: the bins are centred
+    on the integer indices (range -0.5 .. num_classes**2 - 0.5), so float32 rounding cannot move an index into a
+    neighbouring bin (indices < 2**23), and since a float32 count stops increasing at 2**24, the histogram is taken
+    over chunks of at most 2**24 voxels whose counts are added as int64. Ignored voxels get the index -1, outside the
+    range, so they are not counted and no boolean indexing (which would also wait for the GPU) is needed.
+    With torch.use_deterministic_algorithms(True), torch.histc on CUDA raises, so bincount is used then.
+    """
+    with torch.no_grad():
+        nb = num_classes * num_classes
+        if pred_seg.is_cuda and nb < 2 ** 23 and not torch.are_deterministic_algorithms_enabled():
+            idx = pred_seg.flatten().to(torch.float32).mul_(num_classes).add_(gt.flatten())
+            if mask is not None:
+                idx.masked_fill_(~mask.flatten().bool(), -1)
+            cm = sum(torch.histc(c, bins=nb, min=-0.5, max=nb - 0.5).to(torch.int64) for c in idx.split(2 ** 24))
+        else:
+            valid = mask.flatten().bool() if mask is not None else slice(None)
+            idx = (pred_seg.flatten() * num_classes + gt.flatten().long())[valid]
+            cm = torch.bincount(idx, minlength=nb)
+        cm = cm.view(num_classes, num_classes)
+        tp = cm.diagonal()
+        return tp, cm.sum(1) - tp, cm.sum(0) - tp  # cm[predicted, target], so sum(1) is the prediction
 
 
 def get_tp_fp_fn_tn(net_output, gt, axes=None, mask=None, square=False):
@@ -140,15 +198,15 @@ def get_tp_fp_fn_tn(net_output, gt, axes=None, mask=None, square=False):
 
         if net_output.shape == gt.shape:
             # if this is the case then gt is probably already a one hot encoding
-            y_onehot = gt
+            y_onehot = gt.to(torch.float32)
         else:
-            y_onehot = torch.zeros(net_output.shape, device=net_output.device, dtype=torch.bool)
+            y_onehot = torch.zeros(net_output.shape, device=net_output.device, dtype=torch.float32)
             y_onehot.scatter_(1, gt.long(), 1)
 
     tp = net_output * y_onehot
-    fp = net_output * (~y_onehot)
+    fp = net_output * (1 - y_onehot)
     fn = (1 - net_output) * y_onehot
-    tn = (1 - net_output) * (~y_onehot)
+    tn = (1 - net_output) * (1 - y_onehot)
 
     if mask is not None:
         with torch.no_grad():
@@ -172,10 +230,10 @@ def get_tp_fp_fn_tn(net_output, gt, axes=None, mask=None, square=False):
         tn = tn ** 2
 
     if len(axes) > 0:
-        tp = tp.sum(dim=axes, keepdim=False)
-        fp = fp.sum(dim=axes, keepdim=False)
-        fn = fn.sum(dim=axes, keepdim=False)
-        tn = tn.sum(dim=axes, keepdim=False)
+        tp = tp.sum(dim=axes, keepdim=False, dtype=torch.float32)
+        fp = fp.sum(dim=axes, keepdim=False, dtype=torch.float32)
+        fn = fn.sum(dim=axes, keepdim=False, dtype=torch.float32)
+        tn = tn.sum(dim=axes, keepdim=False, dtype=torch.float32)
 
     return tp, fp, fn, tn
 

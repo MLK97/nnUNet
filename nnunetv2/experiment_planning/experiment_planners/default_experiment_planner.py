@@ -10,11 +10,12 @@ from dynamic_network_architectures.building_blocks.helper import convert_dim_to_
 
 from nnunetv2.configuration import ANISO_THRESHOLD
 from nnunetv2.experiment_planning.experiment_planners.network_topology import get_pool_and_conv_props
-from nnunetv2.imageio.reader_writer_registry import determine_reader_writer_from_dataset_json
+from nnunetv2.imageio.reader_writer_registry import determine_reader_writer_from_dataset_json, \
+    LIST_OF_IO_CLASSES_BEFORE_2_9
 from nnunetv2.paths import nnUNet_raw, nnUNet_preprocessed
 from nnunetv2.preprocessing.normalization.map_channel_name_to_normalization import get_normalization_scheme
 from nnunetv2.preprocessing.resampling.default_resampling import resample_data_or_seg_to_shape, compute_new_shape
-from nnunetv2.utilities.dataset_name_id_conversion import maybe_convert_to_dataset_name
+from nnunetv2.utilities.dataset_name_id_conversion import maybe_convert_to_dataset_name, convert_dataset_name_to_id
 from nnunetv2.utilities.default_n_proc_DA import get_allowed_n_proc_DA
 from nnunetv2.utilities.get_network_from_plans import get_network_from_plans
 from nnunetv2.utilities.json_export import recursive_fix_for_json_export
@@ -41,7 +42,7 @@ class ExperimentPlanner(object):
 
         # load dataset fingerprint
         if not isfile(join(preprocessed_folder, 'dataset_fingerprint.json')):
-            raise RuntimeError('Fingerprint missing for this dataset. Please run nnUNet_extract_dataset_fingerprint')
+            raise RuntimeError('Fingerprint missing for this dataset. Please run nnUNetv2_extract_fingerprint')
 
         self.dataset_fingerprint = load_json(join(preprocessed_folder, 'dataset_fingerprint.json'))
 
@@ -87,8 +88,24 @@ class ExperimentPlanner(object):
                                     join(preprocessed_folder, 'splits_final.json'))
 
     def determine_reader_writer(self):
+        """
+        The reader the dataset fingerprint was extracted with: the fingerprint's spacings and shapes are in its array
+        orientation. Fingerprints from before nnU-Net 2.9.0 do not name it. They were extracted with the default of
+        that time (SimpleITKIO for .nii.gz and the other SimpleITK formats), which plans from them keep using.
+        """
         example_image = self.dataset[self.dataset.keys().__iter__().__next__()]['images'][0]
-        return determine_reader_writer_from_dataset_json(self.dataset_json, example_image)
+        fingerprint_reader = self.dataset_fingerprint.get('image_reader_writer')
+        if fingerprint_reader is None:
+            return determine_reader_writer_from_dataset_json(self.dataset_json, example_image,
+                                                             io_classes=LIST_OF_IO_CLASSES_BEFORE_2_9)
+        reader = determine_reader_writer_from_dataset_json(self.dataset_json, example_image)
+        if reader.__name__ != fingerprint_reader:
+            raise RuntimeError(f'The dataset fingerprint of {self.dataset_name} was extracted with the image reader '
+                               f'{fingerprint_reader}, but the planner would now use {reader.__name__} (did '
+                               f'overwrite_image_reader_writer in dataset.json change?). The fingerprint has to be '
+                               f'extracted again with the new reader: nnUNetv2_extract_fingerprint -d '
+                               f'{convert_dataset_name_to_id(self.dataset_name)} --clean')
+        return reader
 
     @staticmethod
     def static_estimate_VRAM_usage(patch_size: Tuple[int],
@@ -377,13 +394,24 @@ class ExperimentPlanner(object):
             approximate_n_voxels_dataset * self.max_dataset_covered / np.prod(patch_size, dtype=np.float64))
         batch_size = max(min(batch_size, bs_corresponding_to_5_percent), self.UNet_min_batch_size)
 
+        return self.assemble_plan(data_identifier, batch_size, patch_size, median_shape, spacing, architecture_kwargs)
+
+    def assemble_plan(self, data_identifier: str, batch_size: int, patch_size, median_shape, spacing,
+                      architecture: dict) -> dict:
+        """
+        Builds the configuration plan dict from an already-determined patch/batch size and architecture. The
+        normalization and resampling schemes are determined here (they do not depend on the network topology).
+        Factored out so planners for fixed-capacity architectures - those that pin their own patch size, batch size
+        and topology rather than deriving them from a VRAM budget - can reuse the exact plan schema without
+        re-running the VRAM-based patch size search.
+        """
         resampling_data, resampling_data_kwargs, resampling_seg, resampling_seg_kwargs = self.determine_resampling()
         resampling_softmax, resampling_softmax_kwargs = self.determine_segmentation_softmax_export_fn()
 
         normalization_schemes, mask_is_used_for_norm = \
             self.determine_normalization_scheme_and_whether_mask_is_used_for_norm()
 
-        plan = {
+        return {
             'data_identifier': data_identifier,
             'preprocessor_name': self.preprocessor_name,
             'batch_size': batch_size,
@@ -398,9 +426,8 @@ class ExperimentPlanner(object):
             'resampling_fn_seg_kwargs': resampling_seg_kwargs,
             'resampling_fn_probabilities': resampling_softmax.__name__,
             'resampling_fn_probabilities_kwargs': resampling_softmax_kwargs,
-            'architecture': architecture_kwargs
+            'architecture': architecture
         }
-        return plan
 
     def plan_experiment(self):
         """
