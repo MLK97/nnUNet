@@ -1,18 +1,31 @@
-import multiprocessing
 import os
-from time import sleep
 from typing import List, Type, Union
 
 import numpy as np
 from batchgenerators.utilities.file_and_folder_operations import load_json, join, save_json, isfile, maybe_mkdir_p
-from tqdm import tqdm
 
 from nnunetv2.imageio.base_reader_writer import BaseReaderWriter
 from nnunetv2.imageio.reader_writer_registry import determine_reader_writer_from_dataset_json
 from nnunetv2.paths import nnUNet_raw, nnUNet_preprocessed
 from nnunetv2.preprocessing.cropping.cropping import crop_to_nonzero
 from nnunetv2.utilities.dataset_name_id_conversion import maybe_convert_to_dataset_name
+from nnunetv2.utilities.label_handling.label_handling import LabelManager
+from nnunetv2.utilities.pool_utils import imap_unordered_with_progress
 from nnunetv2.utilities.utils import get_filenames_of_train_images_and_targets
+
+
+def _analyze_case_and_name_failures(image_files: List[str], segmentation_file: str, *args):
+    """
+    DatasetFingerprintExtractor.analyze_case in a worker process. An exception raised there says what went wrong
+    but not for which case, so it is raised again with the files of the case in its message.
+    """
+    try:
+        return DatasetFingerprintExtractor.analyze_case(image_files, segmentation_file, *args)
+    except Exception as e:
+        raise RuntimeError(f'Could not extract the fingerprint of this case:\n'
+                           f'images: {image_files}\n'
+                           f'segmentation: {segmentation_file}\n'
+                           f'{type(e).__name__}: {e}') from e
 
 
 class DatasetFingerprintExtractor(object):
@@ -26,6 +39,7 @@ class DatasetFingerprintExtractor(object):
         """
         dataset_name = maybe_convert_to_dataset_name(dataset_name_or_id)
         self.verbose = verbose
+        self.show_progress_bar = True
 
         self.dataset_name = dataset_name
         self.input_folder = join(nnUNet_raw, dataset_name)
@@ -40,7 +54,7 @@ class DatasetFingerprintExtractor(object):
 
     @staticmethod
     def collect_foreground_intensities(segmentation: np.ndarray, images: np.ndarray, seed: int = 1234,
-                                       num_samples: int = 10000):
+                                       num_samples: int = 10000, ignore_label: int = None):
         """
         images=image with multiple channels = shape (c, x, y(, z))
         """
@@ -56,6 +70,10 @@ class DatasetFingerprintExtractor(object):
 
         # segmentation is 4d: 1,x,y,z. We need to remove the empty dimension for the following code to work
         foreground_mask = segmentation[0] > 0
+        # the ignore label is not part of the foreground. If it is not excluded here it skews the intensity
+        # statistics (see issue #3055)
+        if ignore_label is not None:
+            foreground_mask &= segmentation[0] != ignore_label
         percentiles = np.array((0.5, 50.0, 99.5))
 
         for i in range(len(images)):
@@ -88,7 +106,7 @@ class DatasetFingerprintExtractor(object):
 
     @staticmethod
     def analyze_case(image_files: List[str], segmentation_file: str, reader_writer_class: Type[BaseReaderWriter],
-                     num_samples: int = 10000):
+                     num_samples: int = 10000, ignore_label: int = None):
         rw = reader_writer_class()
         images, properties_images = rw.read_images(image_files)
         segmentation, properties_seg = rw.read_seg(segmentation_file)
@@ -101,7 +119,8 @@ class DatasetFingerprintExtractor(object):
 
         foreground_intensities_per_channel, foreground_intensity_stats_per_channel = \
             DatasetFingerprintExtractor.collect_foreground_intensities(seg_cropped, data_cropped,
-                                                                       num_samples=num_samples)
+                                                                       num_samples=num_samples,
+                                                                       ignore_label=ignore_label)
 
         spacing = properties_images['spacing']
 
@@ -127,38 +146,26 @@ class DatasetFingerprintExtractor(object):
             num_foreground_samples_per_case = int(self.num_foreground_voxels_for_intensitystats //
                                                   len(self.dataset))
 
-            r = []
-            with multiprocessing.get_context("spawn").Pool(self.num_processes) as p:
-                for k in self.dataset.keys():
-                    r.append(p.starmap_async(DatasetFingerprintExtractor.analyze_case,
-                                             ((self.dataset[k]['images'], self.dataset[k]['label'], reader_writer_class,
-                                               num_foreground_samples_per_case),)))
-                remaining = list(range(len(self.dataset)))
-                # p is pretty nifti. If we kill workers they just respawn but don't do any work.
-                # So we need to store the original pool of workers.
-                workers = [j for j in p._pool]
-                with tqdm(desc=None, total=len(self.dataset), disable=self.verbose) as pbar:
-                    while len(remaining) > 0:
-                        all_alive = all([j.is_alive() for j in workers])
-                        if not all_alive:
-                            raise RuntimeError('Some background worker is 6 feet under. Yuck. \n'
-                                               'OK jokes aside.\n'
-                                               'One of your background processes is missing. This could be because of '
-                                               'an error (look for an error message) or because it was killed '
-                                               'by your OS due to running out of RAM. If you don\'t see '
-                                               'an error message, out of RAM is likely the problem. In that case '
-                                               'reducing the number of workers might help')
-                        done = [i for i in remaining if r[i].ready()]
-                        for _ in done:
-                            pbar.update()
-                        remaining = [i for i in remaining if i not in done]
-                        sleep(0.1)
+            # the ignore label (if any) must not be part of the foreground intensity statistics (issue #3055)
+            label_manager = LabelManager(self.dataset_json['labels'],
+                                         regions_class_order=self.dataset_json.get('regions_class_order'))
+            ignore_label = label_manager.ignore_label
 
-            # results = ptqdm(DatasetFingerprintExtractor.analyze_case,
-            #                 (training_images_per_case, training_labels_per_case),
-            #                 processes=self.num_processes, zipped=True, reader_writer_class=reader_writer_class,
-            #                 num_samples=num_foreground_samples_per_case, disable=self.verbose)
-            results = [i.get()[0] for i in r]
+            # Cases that are next to each other in the dataset are often alike (sorted names, datasets pooled from
+            # several sources), so in dataset order all workers can end up holding the largest cases at the same
+            # time. A shuffled order spreads them. The results are put back in dataset order, so the fingerprint
+            # does not depend on it.
+            keys = list(self.dataset.keys())
+            order = np.random.RandomState(1234).permutation(len(keys))
+            arg_tuples = [(self.dataset[keys[i]]['images'], self.dataset[keys[i]]['label'], reader_writer_class,
+                           num_foreground_samples_per_case, ignore_label) for i in order]
+            # a case that fails stops the run right away, not after all other cases are done
+            results = [None] * len(keys)
+            for j, result in imap_unordered_with_progress(
+                    _analyze_case_and_name_failures, arg_tuples, self.num_processes,
+                    desc="Extracting dataset fingerprint",
+                    show_progress_bar=getattr(self, 'show_progress_bar', True)):
+                results[order[j]] = result
 
             shapes_after_crop = [r[0] for r in results]
             spacings = [r[1] for r in results]
@@ -190,7 +197,9 @@ class DatasetFingerprintExtractor(object):
                     "spacings": spacings,
                     "shapes_after_crop": shapes_after_crop,
                     'foreground_intensity_properties_per_channel': intensity_statistics_per_channel,
-                    "median_relative_size_after_cropping": median_relative_size_after_cropping
+                    "median_relative_size_after_cropping": median_relative_size_after_cropping,
+                    # spacings and shapes are in the array orientation of this reader. The planner uses the same one
+                    "image_reader_writer": reader_writer_class.__name__
                 }
 
             try:
